@@ -1,0 +1,5 @@
+name: "wechat_ilink_client"
+title: "连接微信（自研 iLink 客户端）"
+description: "用自研的薄客户端把个人微信接到 Muse：只调用腾讯官方 iLink Bot API，不用 OpenClaw、不用任何第三方桥，扫码绑定后 Muse 在微信里收发消息。"
+category: "Messaging and communication"
+include_in_prompt: true
