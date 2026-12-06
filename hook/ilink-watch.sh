@@ -16,12 +16,18 @@
 #   - 单实例锁（flock）：重叠触发时后到的实例安静退出
 #   - pending 损坏隔离：队列文件不可解析时改名 .corrupt-<epoch> 保留现场
 #   - 存活心跳：每轮 touch ilink-heartbeat
+# 提速（参照旧桥 gfydfhcf/wechat-ilink-muse-bridge，MIT）：
+#   - 入队即点亮"正在输入"：poll 落盘后自己点亮；队列积压时本脚本每轮续亮
+#   - 热态守候：worker 回复后运行 hook/ilink-warm-wait.sh 守候，维护
+#     ilink-warm.json 心跳；心跳新鲜时本脚本只落盘、不重复 wake，
+#     守候中的 worker 几秒内自己认领，跳过冷启动。心跳过期自动恢复 wake。
+# 路径：客户端目录用环境变量 ILINK_CLIENT_DIR 指定，默认 ~/workspace/wechat-ilink-client。
 # dry-run：不调 poll（poll 自带落盘游标，dry 拉取会真消费消息），
 # 只按当前队列状态报决策。
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
-CLIENT=$HOME/workspace/wechat-ilink-client/cli.py
-CLIENT_DIR=$HOME/workspace/wechat-ilink-client
+CLIENT_DIR=${ILINK_CLIENT_DIR:-$HOME/workspace/wechat-ilink-client}
+CLIENT=$CLIENT_DIR/cli.py
 STATE_DIR=$HOME/hooks/state
 mkdir -p "$STATE_DIR"
 # 单实例锁：用 fd 持有 flock 到脚本结束。拿不到锁 = 已有实例在跑，安静退出。
@@ -33,6 +39,7 @@ fi
 touch "$STATE_DIR/ilink-heartbeat"
 PENDING=$STATE_DIR/ilink-pending.json
 PROC=$STATE_DIR/ilink-processing.json
+WARM=$STATE_DIR/ilink-warm.json
 ALERT=$CLIENT_DIR/alert-state.json
 POLLLOG=$CLIENT_DIR/poll.log
 DRY=${HATCH_HOOK_DRY_RUN:-0}
@@ -74,6 +81,18 @@ queue_count() {
   echo "${n:-0}"
 }
 
+# 热态守候是否在岗：ilink-warm.json 心跳 45 秒内、且未过总时长上限
+# （45 秒与旧桥一致：守候脚本每 5 秒刷新一次心跳，留足余量）。
+warm_alive() {
+  [ -f "$WARM" ] || return 1
+  local hb until_n
+  hb=$(jq -r '.heartbeat // 0' "$WARM" 2>/dev/null || echo 0)
+  until_n=$(jq -r '.until // 0' "$WARM" 2>/dev/null || echo 0)
+  case "$hb" in ''|*[!0-9]*) return 1 ;; esac
+  case "$until_n" in ''|*[!0-9]*) return 1 ;; esac
+  [ $((NOW - hb)) -le 45 ] && [ "$until_n" -gt "$NOW" ]
+}
+
 # 告警状态读写（jq，原子写；dry-run 不写状态）
 astate() { jq -r ".$1 // 0" "$ALERT" 2>/dev/null || echo 0; }
 aset() {
@@ -112,7 +131,18 @@ if [ -s "$PENDING" ]; then
       aset stuck_last "$NOW"
       extra=",\"stuck_alert\":true,\"stuck_minutes\":$(( (NOW - stuck_since) / 60 ))"
     fi
-    wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
+    # 积压期间续亮"正在输入"（队列里只有主人的消息，poll 已过滤）
+    if [ "$DRY" != "1" ]; then
+      sender=$(jq -r '.msgs[0].from_user_id // empty' "$PENDING" 2>/dev/null || true)
+      if [ -n "$sender" ]; then
+        python3 "$CLIENT" typing "$sender" start >/dev/null 2>&1 || true
+      fi
+    fi
+    if warm_alive; then
+      silent "warm worker on duty, $cnt pending left to it"
+    else
+      wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
+    fi
   else
     silent "pending file empty"
   fi
@@ -176,12 +206,22 @@ else
       aset err_since 0
       aset err_last 0
     fi
+    filtered=$(printf '%s' "${out:-}" | jq -r '.filtered // 0' 2>/dev/null || echo 0)
+    if [ "${filtered:-0}" -gt 0 ] 2>/dev/null; then
+      log_line "FILTERED $filtered message(s) from non-owner senders (see unknown_senders.json)"
+    fi
     cnt=$(queue_count "$PENDING")
     rec_extra=""
     if [ -n "$recovered" ]; then rec_extra=",\"recovered\":$recovered"; fi
     if [ "${cnt:-0}" -gt 0 ] 2>/dev/null; then
       log "received $cnt messages"
-      wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra}"
+      if [ -z "$recovered" ] && warm_alive; then
+        # 守候中的 worker 会在数秒内自己认领；带 recovered 时照常 wake，
+        # 免得恢复通知被吞掉（两个 worker 靠 mv 原子认领仲裁，不会重复处理）
+        silent "warm worker on duty, batch left to it"
+      else
+        wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra}"
+      fi
     elif [ -n "$recovered" ]; then
       wake "recovered" "$recovered"
     else

@@ -8,7 +8,7 @@
 
 > 按这个 skill，把我的个人微信接到你这里：<本仓库链接>
 
-你的 Muse 会把文件下载到它的 `~/workspace/custom-skills/wechat_ilink_client/`，照 `SKILL.md` 部署。整个过程只有一步要你本人做：用微信扫它给出的二维码并在手机上确认。
+你的 Muse 会把文件放到它的 `~/workspace/wechat-ilink-client/`，照 `SKILL.md` 部署（放别的目录也行，钩子用环境变量 `ILINK_CLIENT_DIR` 指过去）。整个过程只有一步要你本人做：用微信扫它给出的二维码并在手机上确认。
 
 ## 里面有什么
 
@@ -16,6 +16,7 @@
 - `skill.yaml`：技能描述文件。
 - `ilink_client.py`、`cli.py`：客户端本体（纯 Python 标准库），说明见下文。
 - `hook/ilink-watch.sh`：钩子脚本（每 5 秒触发、单实例锁、消息队列与告警处理），注册成钩子后负责把新消息送进微信专用旁聊。
+- `hook/ilink-warm-wait.sh`：回复后守候脚本。worker 回完一条后运行它守候，连续聊天不用每条都冷启动。
 
 ---
 
@@ -64,8 +65,12 @@
   - `python3 cli.py poll` 一次性拉取（正式流水线用）：新消息写进 `~/hooks/state/ilink-pending.json`，其中图片/文件/视频先下载解密到 `media/` 子目录，队列条目带 `media_path`（失败带 `media_error`，如实标记不吞）。退出码区分 -14 的两种结局：stale 时打印 `TOKEN_STALE`、退出码 4（钩子只安静继续轮询）；真失效时打印 `TOKEN_EXPIRED`、退出码 3（钩子走告警）
   - `python3 cli.py send <to> <ctx> [文本|-] [--key 幂等键]` 发文本；`send <to> <ctx> --file <路径> --kind image|file|video [--key 幂等键] [文本]` 发媒体文件（给了文本先单独发文本、再发媒体）。带 key 时先把发送意图落盘再发，规则见「传输可靠性」
   - `python3 cli.py qr` 只取一次二维码存图（连通性自检）
+  - `python3 cli.py typing <user_id> start|stop` 显示/取消"正在输入"（getconfig 取票据 + sendtyping，票据缓存 9 分钟；装饰性，失败不影响收发）
+  - `python3 cli.py owner` 查看主人白名单、登录账号、收到过消息的发信人和待批发信人；`owner add <user_id>` 加一个账号进白名单
 - 运行时生成的文件：`credentials.json`、`state.json`、`sent-keys.json`（发送账本）、
-  `token_stale.json`（-14 stale 标记）、`qrcode.png`、下载的媒体目录 `media/`（都在本目录，不入库）。
+  `token_stale.json`（-14 stale 标记）、`owner.json`（主人白名单）、`unknown_senders.json`（待批发信人）、
+  `seen_ids.json`（已投递 message_id）、`typing_cache.json`（输入状态票据）、`qrcode.png`、
+  下载的媒体目录 `media/`（都在本目录，不入库）。
 
 ## 传输可靠性
 
@@ -89,6 +94,26 @@
   失败时退避重试共 3 次（间隔 2 秒、4 秒）；拿到响应后的应用错误不重试。
   `getupdates` 长轮询不做内重试——一轮失败就退出，靠钩子下一轮再拉，断连
   也不会被误报成 -14 或其他应用错误。
+
+## 入站过滤与提速
+
+这四项参照旧桥 [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge)
+（MIT License）在生产里验证过的做法移植，`hook/ilink-warm-wait.sh` 由它的同名脚本改写而来：
+
+- **主人白名单**：`poll` 只把 `owner.json` 里账号发来的消息放进队列、唤醒 Muse。名单外的消息
+  不入队、不唤醒，游标照常越过它（不会卡住队列），发信人 ID 和次数记进 `unknown_senders.json`
+  等用户批准。`owner.json` 不存在时，自动用扫码登录的账号（`ilink_user_id`）建立；名单为空
+  等于拒绝所有人。被挡的条数会写进钩子的 `poll.log`（`FILTERED ...`）。
+- **message_id 去重**：服务端偶尔会重复投递同一条消息。`poll` 按 `seen_ids.json` 里最近 500 个
+  message_id 过滤，同一条消息不会进两次队列、不会被回两遍。顺序是：队列落盘 → 记已投递 ID →
+  提交游标，任何一步之前崩溃都只会重拉，不丢消息。队列条目带 `message_id`，worker 回复时用它当
+  `--key`。
+- **入队即点亮"正在输入"**：`poll` 把消息写进队列后，马上对发信人点亮"正在输入"，不等 Muse
+  冷启动；队列积压期间，钩子每轮续亮一次。
+- **回复后守候**：worker 回完一条后运行 `hook/ilink-warm-wait.sh`，守候 180 秒（连续聊天最长
+  30 分钟）。守候期间它每 5 秒刷新 `~/hooks/state/ilink-warm.json` 的心跳并看队列；钩子看到心跳
+  新鲜（45 秒内）就只落盘、不重复唤醒，守候中的 worker 几秒内自己认领，跳过冷启动。worker
+  死掉后心跳过期，钩子自动恢复唤醒。守候只是 shell 脚本看本地文件，不调模型、不耗 token。
 
 ## 边界与说明（如实）
 
