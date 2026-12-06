@@ -23,6 +23,8 @@
   python3 cli.py qr       只取一次二维码并保存图片（连通性自检用，不等扫码）
   python3 cli.py typing <user_id> start|stop
                           显示/取消"正在输入"（装饰性，失败不影响收发）
+  python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]
+                          只上传随机数据到 CDN、不发消息，诊断上传问题（对方看不到任何东西）
   python3 cli.py owner    查看主人白名单、登录账号、待批发信人（部署后自检用）
   python3 cli.py owner add <user_id>
                           把一个发信人加进主人白名单（只能由用户在主聊天里要求）
@@ -357,7 +359,7 @@ def _log_send_error(key, to_user_id, kind, file_bytes, e, elapsed) -> str:
     rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "key": key, "kind": kind or "text",
            "file_bytes": file_bytes, "stage": stage, "elapsed_s": round(elapsed, 1),
            "error_type": type(e).__name__, "error": str(e)[:500]}
-    for attr in ("uploaded_bytes", "http_status"):
+    for attr in ("uploaded_bytes", "http_status", "attempts"):
         if getattr(e, attr, None) is not None:
             rec[attr] = getattr(e, attr)
     try:
@@ -366,6 +368,44 @@ def _log_send_error(key, to_user_id, kind, file_bytes, e, elapsed) -> str:
     except OSError:
         pass
     return stage
+
+
+def do_upload_probe(client: ILinkClient, args: list) -> int:
+    """upload-probe <KB> [KB ...] [--kind file|video|image]：
+    按给定大小生成随机数据，只上传到 CDN、不发消息（对方微信里什么都看不到）。
+    每档打印一行 JSON：成功给出耗时与速度；失败给出阶段、状态码和每次尝试的诊断。"""
+    kind = "file"
+    if "--kind" in args:
+        i = args.index("--kind")
+        kind = args[i + 1] if i + 1 < len(args) else "file"
+        args = args[:i] + args[i + 2:]
+    owners = sorted(load_owner_ids(client))
+    if not owners:
+        print("没有主人账号（owner.json），无法申请上传参数")
+        return 2
+    try:
+        sizes_kb = [float(a) for a in args]
+    except ValueError:
+        print("用法：python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]")
+        return 2
+    if not sizes_kb:
+        print("用法：python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]")
+        return 2
+    worst = 0
+    for kb in sizes_kb:
+        n = int(kb * 1024)
+        rec = {"size_kb": kb, "plain_bytes": n, "kind": kind}
+        try:
+            rec.update(client.probe_upload(owners[0], os.urandom(n), kind))
+            rec["result"] = "UPLOAD_OK"
+        except ILinkError as e:
+            worst = 1
+            rec.update({"result": "UPLOAD_FAILED", "stage": getattr(e, "stage", "unknown"),
+                        "http_status": getattr(e, "http_status", None),
+                        "error": str(e)[:300], "attempts": getattr(e, "attempts", None)})
+        print(json.dumps(rec, ensure_ascii=False))
+        sys.stdout.flush()
+    return worst
 
 
 def do_poll(client: ILinkClient) -> int:
@@ -620,7 +660,8 @@ def do_send(client: ILinkClient, to_user_id: str, context_token: str,
 
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
-    if cmd not in ("all", "login", "serve", "qr", "poll", "send", "typing", "owner"):
+    if cmd not in ("all", "login", "serve", "qr", "poll", "send", "typing", "owner",
+                   "upload-probe"):
         print(__doc__)
         return 2
     client = ILinkClient()
@@ -637,6 +678,11 @@ def main() -> int:
             return 0 if ok else 1
         if cmd == "owner":
             return do_owner(client, sys.argv[2:])
+        if cmd == "upload-probe":
+            if not client.logged_in:
+                print("还没有有效登录")
+                return 1
+            return do_upload_probe(client, sys.argv[2:])
         if cmd == "poll":
             if not client.logged_in:
                 print("NO_TOKEN")

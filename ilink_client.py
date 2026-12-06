@@ -105,6 +105,9 @@ UPLOAD_MEDIA_TYPE = {"image": 1, "video": 2, "file": 3}
 
 # CDN 上传失败重试上限（官方插件策略：4xx 立即放弃，其他失败共试 3 次）
 CDN_UPLOAD_ATTEMPTS = 3
+# CDN 上传失败时记录的响应头（另外所有 x- 开头的头都记）
+CDN_DIAG_HEADERS = ("server", "via", "date", "content-type", "content-length",
+                    "connection", "proxy-agent", "x-cache")
 
 
 def _random_uin_header() -> str:
@@ -748,25 +751,73 @@ class ILinkClient:
                    + urllib.parse.quote(upload_resp["upload_param"], safe="")
                    + "&filekey=" + urllib.parse.quote(filekey, safe=""))
         last_error = None
-        for _attempt in range(CDN_UPLOAD_ATTEMPTS):
+        # 每次尝试都留诊断：状态码、耗时、腾讯 CDN 的 x-error-message（官方插件失败时读的就是它）、
+        # 以及 server / via 等能看出响应出自谁（腾讯还是中间的出网代理）的头和响应体开头。
+        attempts = []
+        for attempt in range(1, CDN_UPLOAD_ATTEMPTS + 1):
+            t0 = time.time()
             try:
-                status, headers, _body = self._http_bytes(
+                status, headers, body = self._http_bytes(
                     "POST", url, data=ciphertext,
                     headers={"Content-Type": "application/octet-stream"})
             except ILinkError as e:
+                attempts.append({"attempt": attempt, "elapsed_s": round(time.time() - t0, 1),
+                                 "transport_error": str(e)[:200]})
                 last_error = e
                 continue
             param = headers.get("x-encrypted-param")
             if status == 200 and param:
                 return param
+            diag = {"attempt": attempt, "status": status,
+                    "elapsed_s": round(time.time() - t0, 1),
+                    "headers": {k: v for k, v in headers.items()
+                                if k in CDN_DIAG_HEADERS or k.startswith("x-")},
+                    "body_head": (body or b"")[:300].decode("utf-8", "replace")}
+            attempts.append(diag)
+            errmsg = headers.get("x-error-message") or ""
             if 400 <= status < 500:
-                err = ILinkError(f"CDN 上传被拒绝：HTTP {status}")
+                err = ILinkError(f"CDN 上传被拒绝：HTTP {status}"
+                                 + (f"，x-error-message={errmsg}" if errmsg else ""))
                 err.http_status = status
+                err.attempts = attempts
                 raise err
             last_error = ILinkError(
-                f"CDN 上传失败：HTTP {status}，x-encrypted-param {'缺失' if not param else '异常'}")
+                f"CDN 上传失败：HTTP {status}"
+                + (f"，x-error-message={errmsg}" if errmsg
+                   else f"，x-encrypted-param {'缺失' if not param else '异常'}"))
             last_error.http_status = status
-        raise last_error or ILinkError("CDN 上传失败")
+        if last_error is None:
+            last_error = ILinkError("CDN 上传失败")
+        last_error.attempts = attempts
+        raise last_error
+
+    def probe_upload(self, to_user_id: str, data: bytes, kind: str = "file") -> dict:
+        """只做 getuploadurl + CDN 上传，不发 sendmessage——对方微信里什么都不会出现。
+        用来诊断上传问题（找大小门槛、看失败响应出自谁），不打扰用户。
+        成功返回各段耗时；失败抛 ILinkError，带 stage / uploaded_bytes / attempts。"""
+        if kind not in UPLOAD_MEDIA_TYPE:
+            raise ILinkError(f"不支持的媒体类别：{kind}")
+        key = os.urandom(16)
+        key_hex = key.hex()
+        filekey = uuid.uuid4().hex
+        ciphertext = aes_ecb_encrypt(key, data)
+        stage = "getuploadurl"
+        t0 = time.time()
+        try:
+            upload_resp = self.get_upload_url(
+                to_user_id, UPLOAD_MEDIA_TYPE[kind], len(data),
+                hashlib.md5(data).hexdigest(), len(ciphertext), key_hex, filekey)
+            t1 = time.time()
+            stage = "cdn_upload"
+            self._upload_ciphertext(upload_resp, filekey, ciphertext)
+            t2 = time.time()
+        except ILinkError as e:
+            e.stage = stage
+            e.uploaded_bytes = len(ciphertext)
+            raise
+        return {"getuploadurl_s": round(t1 - t0, 1), "cdn_upload_s": round(t2 - t1, 1),
+                "cipher_bytes": len(ciphertext),
+                "kb_per_s": round(len(ciphertext) / 1024 / max(t2 - t1, 0.001), 1)}
 
     def send_media(self, to_user_id: str, data: bytes, kind: str,
                    file_name: str | None = None,
