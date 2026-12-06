@@ -18,6 +18,8 @@
 #   - 存活心跳：每轮 touch ilink-heartbeat
 # 提速（参照旧桥 gfydfhcf/wechat-ilink-muse-bridge，MIT）：
 #   - 入队即点亮"正在输入"：poll 落盘后自己点亮；队列积压时本脚本每轮续亮
+#   - 按批次唤醒：同一批消息只唤醒一次；超过 180 秒没人认领、且没有 worker
+#     在干活，才补唤醒一次（不再每 5 秒唤醒、堆出空转回合）
 #   - 热态守候：worker 回复后运行 hook/ilink-warm-wait.sh 守候，维护
 #     ilink-warm.json 心跳；心跳新鲜时本脚本只落盘、不重复 wake，
 #     守候中的 worker 几秒内自己认领，跳过冷启动。心跳过期自动恢复 wake。
@@ -40,6 +42,11 @@ touch "$STATE_DIR/ilink-heartbeat"
 PENDING=$STATE_DIR/ilink-pending.json
 PROC=$STATE_DIR/ilink-processing.json
 WARM=$STATE_DIR/ilink-warm.json
+# 唤醒记账：同一批消息只唤醒一次（批次 = 队列第一条的 message_id）。
+# 已唤醒过的批次，只有在超过 REWAKE_S 秒仍没人认领、且没有 worker 在干活时
+# 才补唤醒一次。180 秒按冷启动 1~3 分钟的上限定，拿到实测数据后再调。
+WAKEMARK=$STATE_DIR/ilink-wake.json
+REWAKE_S=${ILINK_REWAKE_S:-180}
 ALERT=$CLIENT_DIR/alert-state.json
 POLLLOG=$CLIENT_DIR/poll.log
 DRY=${HATCH_HOOK_DRY_RUN:-0}
@@ -93,6 +100,33 @@ warm_alive() {
   [ $((NOW - hb)) -le 45 ] && [ "$until_n" -gt "$NOW" ]
 }
 
+# 按批次去重的唤醒：避免积压期间每 5 秒唤醒一次、在旁聊里堆出几十个空转回合。
+wake_batch() {
+  local reason=$1 payload=$2 batch last_b last_at
+  batch=$(jq -r '.msgs[0].message_id // empty' "$PENDING" 2>/dev/null || true)
+  [ -n "$batch" ] || batch="nomid-$(cksum < "$PENDING" 2>/dev/null | cut -d' ' -f1)"
+  last_b=$(jq -r '.batch // empty' "$WAKEMARK" 2>/dev/null || true)
+  last_at=$(jq -r '.at // 0' "$WAKEMARK" 2>/dev/null || echo 0)
+  case "$last_at" in ''|*[!0-9]*) last_at=0 ;; esac
+  if [ "$batch" = "$last_b" ]; then
+    if [ -f "$PROC" ]; then
+      silent "batch $batch already woken, worker busy"
+      return 0
+    fi
+    if [ $((NOW - last_at)) -lt "$REWAKE_S" ]; then
+      silent "batch $batch already woken $((NOW - last_at))s ago, waiting for claim"
+      return 0
+    fi
+    log_line "REWAKE batch $batch unclaimed for $((NOW - last_at))s"
+  fi
+  if [ "$DRY" != "1" ]; then
+    local tmp="$WAKEMARK.tmp.$$"
+    jq -n --arg b "$batch" --argjson a "$NOW" '{batch: $b, at: $a}' > "$tmp" 2>/dev/null \
+      && mv "$tmp" "$WAKEMARK" 2>/dev/null || true
+  fi
+  wake "$reason" "$payload"
+}
+
 # 告警状态读写（jq，原子写；dry-run 不写状态）
 astate() { jq -r ".$1 // 0" "$ALERT" 2>/dev/null || echo 0; }
 aset() {
@@ -141,7 +175,7 @@ if [ -s "$PENDING" ]; then
     if warm_alive; then
       silent "warm worker on duty, $cnt pending left to it"
     else
-      wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
+      wake_batch "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
     fi
   else
     silent "pending file empty"
@@ -219,8 +253,11 @@ else
         # 守候中的 worker 会在数秒内自己认领；带 recovered 时照常 wake，
         # 免得恢复通知被吞掉（两个 worker 靠 mv 原子认领仲裁，不会重复处理）
         silent "warm worker on duty, batch left to it"
-      else
+      elif [ -n "$recovered" ]; then
+        # 带恢复通知的唤醒照常发，不参与批次去重（免得恢复通知被吞掉）
         wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra}"
+      else
+        wake_batch "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"}"
       fi
     elif [ -n "$recovered" ]; then
       wake "recovered" "$recovered"

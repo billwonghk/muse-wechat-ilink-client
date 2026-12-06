@@ -80,8 +80,8 @@ TOKEN_STALE_WINDOW = 3600
 TOKEN_STALE_PATH = os.path.join(HERE, "token_stale.json")
 
 # sendmessage 的传输重试：断连/超时（没拿到有效响应）用同一个 client_id
-# 只重试 1 次，间隔 5 秒；服务端按 client_id 去重，重试不会发重。
-SEND_ATTEMPTS = 2
+# 最多重试 2 次（共 3 次），间隔 5 秒；服务端按 client_id 去重，重试不会发重。
+SEND_ATTEMPTS = 3  # 与 TRANSPORT_ATTEMPTS 一致；同一 client_id 重发由服务端去重，不会发重
 SEND_RETRY_DELAY_S = 5
 
 # 幂等请求（取码、查状态、媒体下载）的传输重试：共 3 次，间隔 2 秒、4 秒。
@@ -729,7 +729,8 @@ class ILinkClient:
             "base_info": {"channel_version": CHANNEL_VERSION},
         }
         path = "/ilink/bot/getuploadurl"
-        resp = self._request("POST", path, body=body, auth=True)
+        # 只是申请上传参数，没拿到有效响应时可以安全重试（与其他幂等请求同一策略）
+        resp = _retry_on_transport(lambda: self._request("POST", path, body=body, auth=True))
         if resp.get("upload_full_url") or resp.get("upload_param"):
             return resp
         # 没有可用参数时让 _check 给出 -14 / 业务错误的确切说法
@@ -759,9 +760,12 @@ class ILinkClient:
             if status == 200 and param:
                 return param
             if 400 <= status < 500:
-                raise ILinkError(f"CDN 上传被拒绝：HTTP {status}")
+                err = ILinkError(f"CDN 上传被拒绝：HTTP {status}")
+                err.http_status = status
+                raise err
             last_error = ILinkError(
                 f"CDN 上传失败：HTTP {status}，x-encrypted-param {'缺失' if not param else '异常'}")
+            last_error.http_status = status
         raise last_error or ILinkError("CDN 上传失败")
 
     def send_media(self, to_user_id: str, data: bytes, kind: str,
@@ -783,10 +787,19 @@ class ILinkClient:
         key_hex = key.hex()
         filekey = uuid.uuid4().hex
         ciphertext = aes_ecb_encrypt(key, data)
-        upload_resp = self.get_upload_url(
-            to_user_id, UPLOAD_MEDIA_TYPE[kind], len(data),
-            hashlib.md5(data).hexdigest(), len(ciphertext), key_hex, filekey)
-        download_param = self._upload_ciphertext(upload_resp, filekey, ciphertext)
+        # 每一段失败都在异常上标明 stage（getuploadurl / cdn_upload / sendmessage）
+        # 和密文字节数，cli.py 据此写 send-errors.log，定位卡在哪一段。
+        stage = "getuploadurl"
+        try:
+            upload_resp = self.get_upload_url(
+                to_user_id, UPLOAD_MEDIA_TYPE[kind], len(data),
+                hashlib.md5(data).hexdigest(), len(ciphertext), key_hex, filekey)
+            stage = "cdn_upload"
+            download_param = self._upload_ciphertext(upload_resp, filekey, ciphertext)
+        except ILinkError as e:
+            e.stage = stage
+            e.uploaded_bytes = len(ciphertext)
+            raise
         media_ref = {
             "encrypt_query_param": download_param,
             # 发送方约定：aes_key = base64(32 位 hex 字符串的 ASCII 字节)
@@ -804,4 +817,9 @@ class ILinkClient:
                     "file_item": {"media": media_ref,
                                   "file_name": file_name or "file",
                                   "len": str(len(data))}}
-        return self._send_item(to_user_id, item, ctx, client_id=client_id)
+        try:
+            return self._send_item(to_user_id, item, ctx, client_id=client_id)
+        except ILinkError as e:
+            e.stage = "sendmessage"
+            e.uploaded_bytes = len(ciphertext)
+            raise

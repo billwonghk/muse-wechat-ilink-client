@@ -15,6 +15,7 @@
                           未发过的 key 先把发送意图（含固定 client_id）落盘再发，
                           断连时客户端内部用同一 client_id 重试 1 次（服务端
                           按 client_id 去重，不会发重）
+  （context_token 写 auto：用该用户最近一次消息留下的 token，脚本主动发送时用）
   python3 cli.py send <to> <context_token> --file <路径> --kind image|file|video
                           [--key <幂等键>] [文本]
                           发一个媒体文件（走 CDN 上传）；给了文本时先单独
@@ -49,6 +50,7 @@ import time
 import uuid
 
 from ilink_client import (ILinkClient, ILinkError, ILinkSessionExpired,
+                          ILinkTransportError,
                           ILinkTokenStale, HERE, MEDIA_DIR, ITEM_TEXT,
                           ITEM_VOICE)
 
@@ -79,6 +81,19 @@ OWNER_PATH = os.path.join(HERE, "owner.json")
 UNKNOWN_SENDERS_PATH = os.path.join(HERE, "unknown_senders.json")
 SEEN_PATH = os.path.join(HERE, "seen_ids.json")
 SEEN_CAP = 500  # 记最近 500 个 message_id，与旧桥一致
+
+# 轮询指标：每次 getupdates 一行（时间、结果、耗时、条数），用来算失败率、
+# 看断线前挂了多少秒。约 5 秒一轮、每行约 80 字节，一天约 1.5 MB；
+# 超过 4 MB 只留后一半，保证至少有一天多的数据可查。
+POLL_METRICS_PATH = os.path.join(HERE, "poll-metrics.log")
+POLL_METRICS_MAX_BYTES = 4 * 1024 * 1024
+# 一次 poll 内断线后的重拉：间隔 2 秒（官方插件 monitor 的取值），最多拉 3 次，
+# 且只在已用时间不到 60 秒时才重拉——最坏 45+2+45 秒，留在钩子 120 秒的封顶内。
+POLL_RETRY_DELAY_S = 2
+POLL_MAX_ATTEMPTS = 3
+POLL_RETRY_BUDGET_S = 60
+# 发送失败的完整记录：卡在哪一段、文件多大、用了多久、错误原文
+SEND_ERRORS_PATH = os.path.join(HERE, "send-errors.log")
 
 
 def save_qr_image(img_content: str) -> str:
@@ -317,6 +332,42 @@ def mark_seen(ids: list) -> None:
     _atomic_json(SEEN_PATH, merged[-keep:])
 
 
+def _poll_metric(outcome: str, elapsed: float, count: int, error: str = "") -> None:
+    """记一行轮询指标（制表符分隔：时间、结果、耗时秒、条数、错误摘要）。
+    写失败不影响收消息。"""
+    try:
+        line = "\t".join([time.strftime("%Y-%m-%dT%H:%M:%S%z"), outcome,
+                          f"{elapsed:.1f}", str(count), error[:120]]) + "\n"
+        with open(POLL_METRICS_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+        if os.path.getsize(POLL_METRICS_PATH) > POLL_METRICS_MAX_BYTES:
+            with open(POLL_METRICS_PATH, "rb") as f:
+                f.seek(-POLL_METRICS_MAX_BYTES // 2, os.SEEK_END)
+                tail = f.read().split(b"\n", 1)[-1]
+            with open(POLL_METRICS_PATH + ".tmp", "wb") as f:
+                f.write(tail)
+            os.replace(POLL_METRICS_PATH + ".tmp", POLL_METRICS_PATH)
+    except OSError:
+        pass
+
+
+def _log_send_error(key, to_user_id, kind, file_bytes, e, elapsed) -> str:
+    """把一次发送失败完整记进 send-errors.log（一行一个 JSON），返回卡住的阶段。"""
+    stage = getattr(e, "stage", "sendmessage" if not kind else "unknown")
+    rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "key": key, "kind": kind or "text",
+           "file_bytes": file_bytes, "stage": stage, "elapsed_s": round(elapsed, 1),
+           "error_type": type(e).__name__, "error": str(e)[:500]}
+    for attr in ("uploaded_bytes", "http_status"):
+        if getattr(e, attr, None) is not None:
+            rec[attr] = getattr(e, attr)
+    try:
+        with open(SEND_ERRORS_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return stage
+
+
 def do_poll(client: ILinkClient) -> int:
     """一次性拉取（旧流水线同款）：调一次 getupdates，有新消息就按旧队列
     格式合并写进 ilink-pending.json，写成功后才落盘游标（client.commit），
@@ -324,15 +375,30 @@ def do_poll(client: ILinkClient) -> int:
     -14 的两种结局分开报：窗口内是 stale——打印 TOKEN_STALE、退出码 4，
     不动凭据，hook 只安静继续轮询；持续超过 1 小时才判失效——打印
     TOKEN_EXPIRED、退出码 3，hook 走告警流程请用户重新扫码。"""
-    try:
-        msgs = client.get_updates()
-    except ILinkTokenStale:
-        print("TOKEN_STALE")
-        return EXIT_TOKEN_STALE
-    except ILinkSessionExpired:
-        client.mark_session_expired()
-        print("TOKEN_EXPIRED")
-        return EXIT_SESSION_EXPIRED
+    start = time.time()
+    msgs = None
+    for attempt in range(1, POLL_MAX_ATTEMPTS + 1):
+        t0 = time.time()
+        try:
+            msgs = client.get_updates()
+            _poll_metric("ok" if msgs else "empty", time.time() - t0, len(msgs))
+            break
+        except ILinkTransportError as e:
+            # 断线：游标没前进，重拉不会丢消息。记下这次挂了多少秒再断的
+            _poll_metric("disconnect", time.time() - t0, 0, str(e))
+            if attempt >= POLL_MAX_ATTEMPTS or time.time() - start >= POLL_RETRY_BUDGET_S:
+                raise ILinkTransportError(
+                    f"{e}（本轮重拉 {attempt} 次仍断，最后一次挂了 {time.time() - t0:.1f} 秒）") from e
+            time.sleep(POLL_RETRY_DELAY_S)
+        except ILinkTokenStale:
+            _poll_metric("token_stale", time.time() - t0, 0)
+            print("TOKEN_STALE")
+            return EXIT_TOKEN_STALE
+        except ILinkSessionExpired:
+            _poll_metric("token_expired", time.time() - t0, 0)
+            client.mark_session_expired()
+            print("TOKEN_EXPIRED")
+            return EXIT_SESSION_EXPIRED
     owners = load_owner_ids(client)
     seen = set(load_seen())
     kept, new_ids, filtered, dups = [], [], 0, 0
@@ -504,6 +570,8 @@ def do_send(client: ILinkClient, to_user_id: str, context_token: str,
         # 传输重试仍复用同一个）；有 key 时按条号派生，重入可复现。
         return f"{client_id}-{n}" if client_id else None
 
+    t_start = time.time()
+    data = b""
     try:
         if file_path:
             try:
@@ -532,7 +600,9 @@ def do_send(client: ILinkClient, to_user_id: str, context_token: str,
         print("TOKEN_EXPIRED")
         return EXIT_SESSION_EXPIRED
     except ILinkError as e:
-        print(f"SEND_FAILED: {e}")
+        stage = _log_send_error(key, to_user_id, kind if file_path else None,
+                                len(data) if file_path else None, e, time.time() - t_start)
+        print(f"SEND_FAILED[{stage}]: {e}")
         return 1
     if key:
         book[key] = {"client_id": client_id, "status": "sent",
@@ -614,7 +684,9 @@ def main() -> int:
             if not client.logged_in:
                 print("还没有有效登录，先运行：python3 cli.py login")
                 return 1
-            return do_send(client, pos[0], pos[1], text, key,
+            # context_token 写 auto 时用缓存里该用户最近一次消息留下的 token
+            ctx_arg = None if pos[1] == "auto" else pos[1]
+            return do_send(client, pos[0], ctx_arg, text, key,
                            file_path=file_path, kind=kind)
         if cmd in ("all", "login") and not client.logged_in:
             if not do_login(client):
