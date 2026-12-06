@@ -20,6 +20,18 @@
                           发一个媒体文件（走 CDN 上传）；给了文本时先单独
                           发文本、再发媒体（协议不许文本与媒体同发一条）
   python3 cli.py qr       只取一次二维码并保存图片（连通性自检用，不等扫码）
+  python3 cli.py typing <user_id> start|stop
+                          显示/取消"正在输入"（装饰性，失败不影响收发）
+  python3 cli.py owner    查看主人白名单、登录账号、待批发信人（部署后自检用）
+  python3 cli.py owner add <user_id>
+                          把一个发信人加进主人白名单（只能由用户在主聊天里要求）
+
+poll 的三道过滤（参照旧桥 gfydfhcf/wechat-ilink-muse-bridge，MIT）：
+  - 主人白名单：只有 owner.json 里的账号的消息会入队、唤醒 Muse；名单外的
+    不入队、不唤醒，发信人 ID 记进 unknown_senders.json 等用户批准。
+    owner.json 不存在时，自动用扫码登录的账号（ilink_user_id）建立。
+  - message_id 去重：服务端偶尔重复投递同一条消息，按最近 500 个 message_id 过滤。
+  - 入队即点亮"正在输入"：消息落盘后马上对发信人点亮，不等 Muse 冷启动。
 
 收消息循环里，收到文本消息（语音消息用腾讯转写文本）就回一句固定测试回复；
 媒体消息会下载解密落盘并打印路径。Ctrl+C 退出。
@@ -61,6 +73,12 @@ PENDING_PATH = os.path.join(os.path.expanduser("~"), "hooks", "state", "ilink-pe
 # 同 key 重入：已 sent 直接跳过，未 sent 复用原 client_id 继续发。
 # （旧格式 key -> 时间戳是更早的版本留下的，读到时按已 sent 对待。）
 SENT_KEYS_PATH = os.path.join(HERE, "sent-keys.json")
+
+# 主人白名单 / 待批发信人 / 已投递 message_id（入站去重）
+OWNER_PATH = os.path.join(HERE, "owner.json")
+UNKNOWN_SENDERS_PATH = os.path.join(HERE, "unknown_senders.json")
+SEEN_PATH = os.path.join(HERE, "seen_ids.json")
+SEEN_CAP = 500  # 记最近 500 个 message_id，与旧桥一致
 
 
 def save_qr_image(img_content: str) -> str:
@@ -230,6 +248,75 @@ def _download_message_media(client: ILinkClient, m: dict) -> tuple:
     return paths, ("; ".join(errors) if errors else None)
 
 
+def _atomic_json(path: str, data) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def load_owner_ids(client: ILinkClient) -> set:
+    """主人白名单。owner.json 不存在时用扫码登录的账号（ilink_user_id）自动建立；
+    都没有时返回空集合——空名单等于拒绝所有人（宁可不回，也不让陌生人唤醒 Muse）。"""
+    try:
+        with open(OWNER_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        ids = data.get("owner_ids") or []
+        return {str(i) for i in ids if i}
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError):
+        # 文件坏了：不自动覆盖（可能有用户手工加的账号），按空名单处理并提示
+        print("OWNER_FILE_CORRUPT", file=sys.stderr)
+        return set()
+    if client.ilink_user_id:
+        _atomic_json(OWNER_PATH, {"owner_ids": [client.ilink_user_id],
+                                  "source": "login", "at": int(time.time())})
+        return {str(client.ilink_user_id)}
+    return set()
+
+
+def note_unknown_sender(from_id: str) -> None:
+    """记一个被白名单挡下的发信人：ID、次数、首次/最近时间。不记消息内容。"""
+    try:
+        with open(UNKNOWN_SENDERS_PATH, encoding="utf-8") as f:
+            book = json.load(f)
+        if not isinstance(book, dict):
+            book = {}
+    except (OSError, ValueError):
+        book = {}
+    now = int(time.time())
+    e = book.get(from_id) or {"count": 0, "first_seen": now}
+    e["count"] = int(e.get("count", 0)) + 1
+    e["last_seen"] = now
+    book[from_id] = e
+    try:
+        _atomic_json(UNKNOWN_SENDERS_PATH, book)
+    except OSError:
+        pass
+
+
+def load_seen() -> list:
+    try:
+        with open(SEEN_PATH, encoding="utf-8") as f:
+            ids = json.load(f)
+        return [str(i) for i in ids] if isinstance(ids, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def mark_seen(ids: list) -> None:
+    """把这一批已入队的 message_id 记为已投递。保留量取 500 和本批大小的较大者，
+    避免一大批消息把自己前面的 ID 挤掉。"""
+    if not ids:
+        return
+    seen = load_seen()
+    have = set(seen)
+    merged = seen + [i for i in ids if i not in have]
+    keep = max(SEEN_CAP, len(ids))
+    _atomic_json(SEEN_PATH, merged[-keep:])
+
+
 def do_poll(client: ILinkClient) -> int:
     """一次性拉取（旧流水线同款）：调一次 getupdates，有新消息就按旧队列
     格式合并写进 ilink-pending.json，写成功后才落盘游标（client.commit），
@@ -246,10 +333,32 @@ def do_poll(client: ILinkClient) -> int:
         client.mark_session_expired()
         print("TOKEN_EXPIRED")
         return EXIT_SESSION_EXPIRED
+    owners = load_owner_ids(client)
+    seen = set(load_seen())
+    kept, new_ids, filtered, dups = [], [], 0, 0
+    for m in msgs:
+        mid = m.get("message_id")
+        if mid is not None:
+            mid = str(mid)
+            if mid in seen:
+                dups += 1
+                continue
+            seen.add(mid)
+            new_ids.append(mid)
+        sender = m.get("from_user_id")
+        if not sender or str(sender) not in owners:
+            # 名单外：不入队、不唤醒；ID 已进 new_ids，提交后游标越过它，不会卡队列
+            filtered += 1
+            if sender:
+                note_unknown_sender(str(sender))
+            continue
+        kept.append(m)
+    msgs = kept
     if msgs:
         entries = []
         for m in msgs:
-            e = {"from_user_id": m["from_user_id"],
+            e = {"message_id": m.get("message_id"),
+                 "from_user_id": m["from_user_id"],
                  "context_token": m["context_token"],
                  "kind": _entry_kind(m),
                  "item_types": m["item_types"]}
@@ -283,8 +392,44 @@ def do_poll(client: ILinkClient) -> int:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"msgs": existing + entries}, f, ensure_ascii=False)
         os.replace(tmp, PENDING_PATH)
+    # 顺序：队列落盘 → 记已投递 ID → 提交游标。任何一步之前崩溃，
+    # 消息都会被重新拉到（至少一次），不会丢。
+    mark_seen(new_ids)
     client.commit()
-    print(json.dumps({"count": len(msgs)}, ensure_ascii=False))
+    # 入队即点亮"正在输入"（每个发信人一次；失败忽略）
+    for sender in dict.fromkeys(m["from_user_id"] for m in msgs):
+        client.set_typing(sender, start=True)
+    print(json.dumps({"count": len(msgs), "filtered": filtered,
+                      "duplicates": dups}, ensure_ascii=False))
+    return 0
+
+
+def do_owner(client: ILinkClient, args: list) -> int:
+    """owner：查看白名单与自检信息；owner add <id>：加一个账号进白名单。"""
+    if args[:1] == ["add"]:
+        if len(args) < 2 or not args[1]:
+            print("用法：python3 cli.py owner add <user_id>")
+            return 2
+        owners = load_owner_ids(client)
+        owners.add(args[1])
+        _atomic_json(OWNER_PATH, {"owner_ids": sorted(owners), "source": "manual",
+                                  "at": int(time.time())})
+        print(f"OWNER_ADDED:{args[1]}")
+        return 0
+    owners = sorted(load_owner_ids(client))
+    try:
+        with open(UNKNOWN_SENDERS_PATH, encoding="utf-8") as f:
+            unknown = json.load(f)
+    except (OSError, ValueError):
+        unknown = {}
+    known_senders = sorted(client._last_context.keys())
+    print(json.dumps({
+        "owner_ids": owners,
+        "login_user_id": client.ilink_user_id,
+        "senders_seen": known_senders,
+        "owner_matches_a_seen_sender": bool(set(owners) & set(known_senders)),
+        "unknown_senders": unknown,
+    }, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -405,7 +550,7 @@ def do_send(client: ILinkClient, to_user_id: str, context_token: str,
 
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
-    if cmd not in ("all", "login", "serve", "qr", "poll", "send"):
+    if cmd not in ("all", "login", "serve", "qr", "poll", "send", "typing", "owner"):
         print(__doc__)
         return 2
     client = ILinkClient()
@@ -413,6 +558,15 @@ def main() -> int:
         if cmd == "qr":
             do_qr(client)
             return 0
+        if cmd == "typing":
+            if len(sys.argv) < 4 or sys.argv[3] not in ("start", "stop"):
+                print("用法：python3 cli.py typing <user_id> start|stop")
+                return 2
+            ok = client.logged_in and client.set_typing(sys.argv[2], start=(sys.argv[3] == "start"))
+            print("TYPING_OK" if ok else "TYPING_FAILED")
+            return 0 if ok else 1
+        if cmd == "owner":
+            return do_owner(client, sys.argv[2:])
         if cmd == "poll":
             if not client.logged_in:
                 print("NO_TOKEN")

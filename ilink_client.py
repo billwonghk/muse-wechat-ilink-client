@@ -7,6 +7,8 @@
   - POST /ilink/bot/getupdates                  长轮询收消息（get_updates_buf 游标防丢防重）
   - POST /ilink/bot/sendmessage                 发消息（必须带会话的 context_token）
   - POST /ilink/bot/getuploadurl                发媒体前拿 CDN 上传参数
+  - POST /ilink/bot/getconfig                   取某用户的 typing_ticket
+  - POST /ilink/bot/sendtyping                  显示/取消"正在输入"（status 1 开 / 2 关）
 
 媒体（图片/文件/视频）走腾讯 CDN（https://novac2c.cdn.weixin.qq.com/c2c）：
   内容一律 AES-128-ECB + PKCS7 加密存放。收：按条目里的 media 引用下载密文、本地解密；
@@ -54,6 +56,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CREDENTIALS_PATH = os.path.join(HERE, "credentials.json")
 STATE_PATH = os.path.join(HERE, "state.json")
 MEDIA_DIR = os.path.join(HERE, "media")
+# "正在输入"票据缓存：user_id -> {"ticket", "at"}。票据 9 分钟内复用，
+# 取值参照旧桥 gfydfhcf/wechat-ilink-muse-bridge（MIT）的实测做法。
+TYPING_CACHE_PATH = os.path.join(HERE, "typing_cache.json")
+TYPING_TICKET_TTL = 540
+TYPING_START = 1
+TYPING_STOP = 2
 
 # 超时参数。依据：官方插件 @tencent-weixin/openclaw-weixin 对 getupdates 和
 # get_qrcode_status 两个长轮询接口，客户端都等 35 秒，超时按"没有新情况"处理。
@@ -527,6 +535,7 @@ class ILinkClient:
             elif t in MEDIA_ITEM_KIND:
                 media_items.append({"kind": MEDIA_ITEM_KIND[t], "item": item})
         return {
+            "message_id": raw.get("message_id"),
             "from_user_id": raw.get("from_user_id"),
             "message_type": raw.get("message_type"),
             "item_types": item_types,
@@ -534,6 +543,59 @@ class ILinkClient:
             "context_token": raw.get("context_token"),
             "media_items": media_items,
         }
+
+    # ---------- "正在输入" ----------
+
+    def _typing_ticket(self, to_user_id: str, force: bool = False) -> str | None:
+        """取（或刷新）某用户的 typing_ticket：getconfig 需要该用户最近一次
+        消息留下的 context_token，取到的票据缓存 9 分钟。没有 context_token
+        （对方还没发过消息）时返回 None。"""
+        cache = {}
+        try:
+            cache = _read_json(TYPING_CACHE_PATH)
+        except Exception:
+            cache = {}
+        entry = cache.get(to_user_id) or {}
+        now = int(time.time())
+        if (not force and entry.get("ticket")
+                and now - int(entry.get("at", 0)) < TYPING_TICKET_TTL):
+            return entry["ticket"]
+        ctx = self._last_context.get(to_user_id)
+        if not ctx:
+            return None
+        resp = self._request("POST", "/ilink/bot/getconfig",
+                             body={"ilink_user_id": to_user_id, "context_token": ctx,
+                                   "base_info": {"channel_version": CHANNEL_VERSION}},
+                             auth=True)
+        ticket = resp.get("typing_ticket")
+        if ticket:
+            cache[to_user_id] = {"ticket": ticket, "at": now}
+            try:
+                _write_private_json(TYPING_CACHE_PATH, cache)
+            except OSError:
+                pass
+        return ticket
+
+    def set_typing(self, to_user_id: str, start: bool = True) -> bool:
+        """显示 / 取消"正在输入"。纯装饰性功能：任何失败都只返回 False，
+        绝不抛异常、绝不影响收发主流程。票据失效（ret 非 0）时强制刷新重试一次。"""
+        status = TYPING_START if start else TYPING_STOP
+        try:
+            for force in (False, True):
+                ticket = self._typing_ticket(to_user_id, force=force)
+                if not ticket:
+                    return False
+                resp = self._request(
+                    "POST", "/ilink/bot/sendtyping",
+                    body={"ilink_user_id": to_user_id, "typing_ticket": ticket,
+                          "status": status,
+                          "base_info": {"channel_version": CHANNEL_VERSION}},
+                    auth=True)
+                if resp.get("ret", 0) in (0, None) and resp.get("errcode", 0) in (0, None):
+                    return True
+            return False
+        except Exception:
+            return False
 
     # ---------- 发消息 ----------
 
