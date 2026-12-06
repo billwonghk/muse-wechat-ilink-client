@@ -23,8 +23,9 @@
   python3 cli.py qr       只取一次二维码并保存图片（连通性自检用，不等扫码）
   python3 cli.py typing <user_id> start|stop
                           显示/取消"正在输入"（装饰性，失败不影响收发）
-  python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]
-                          只上传随机数据到 CDN、不发消息，诊断上传问题（对方看不到任何东西）
+  python3 cli.py upload-probe <KB 或 文件路径> [...] [--kind file|video|image]
+                          只上传到 CDN、不发消息，诊断上传问题（对方看不到任何东西）；
+                          随机数据只适合 --kind file，视频要用真实文件
   python3 cli.py owner    查看主人白名单、登录账号、待批发信人（部署后自检用）
   python3 cli.py owner add <user_id>
                           把一个发信人加进主人白名单（只能由用户在主聊天里要求）
@@ -371,8 +372,11 @@ def _log_send_error(key, to_user_id, kind, file_bytes, e, elapsed) -> str:
 
 
 def do_upload_probe(client: ILinkClient, args: list) -> int:
-    """upload-probe <KB> [KB ...] [--kind file|video|image]：
-    按给定大小生成随机数据，只上传到 CDN、不发消息（对方微信里什么都看不到）。
+    """upload-probe <KB 或 文件路径> [...] [--kind file|video|image]：
+    参数是数字时按该大小生成随机数据，是已存在的文件路径时上传该文件的真实内容；
+    只上传到 CDN、不发消息（对方微信里什么都看不到）。
+    注意：随机数据只适合 --kind file。服务端拿得到 aeskey 和明文 MD5，视频/图片类型
+    可能会校验内容，随机数据当视频传会被拒，测不出大小或网络问题。
     每档打印一行 JSON：成功给出耗时与速度；失败给出阶段、状态码和每次尝试的诊断。"""
     kind = "file"
     if "--kind" in args:
@@ -383,20 +387,31 @@ def do_upload_probe(client: ILinkClient, args: list) -> int:
     if not owners:
         print("没有主人账号（owner.json），无法申请上传参数")
         return 2
-    try:
-        sizes_kb = [float(a) for a in args]
-    except ValueError:
-        print("用法：python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]")
-        return 2
-    if not sizes_kb:
-        print("用法：python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]")
+    usage = "用法：python3 cli.py upload-probe <KB 或 文件路径> [...] [--kind file|video|image]"
+    items = []
+    for a in args:
+        if os.path.isfile(a):
+            items.append(("file", a))
+        else:
+            try:
+                items.append(("random", float(a)))
+            except ValueError:
+                print(f"既不是数字也不是存在的文件：{a}\n{usage}")
+                return 2
+    if not items:
+        print(usage)
         return 2
     worst = 0
-    for kb in sizes_kb:
-        n = int(kb * 1024)
-        rec = {"size_kb": kb, "plain_bytes": n, "kind": kind}
+    for src, val in items:
+        if src == "file":
+            with open(val, "rb") as f:
+                data = f.read()
+            rec = {"source": os.path.basename(val), "plain_bytes": len(data), "kind": kind}
+        else:
+            data = os.urandom(int(val * 1024))
+            rec = {"source": f"random {val} KB", "plain_bytes": len(data), "kind": kind}
         try:
-            rec.update(client.probe_upload(owners[0], os.urandom(n), kind))
+            rec.update(client.probe_upload(owners[0], data, kind))
             rec["result"] = "UPLOAD_OK"
         except ILinkError as e:
             worst = 1

@@ -136,9 +136,10 @@
 - **CDN 上传诊断**：上传失败时，每次尝试都记状态码、耗时、腾讯 CDN 的 `x-error-message`
   （官方插件失败时读的就是这个头）、`server` / `via` 等能看出响应出自谁的头和响应体开头，
   写进 `send-errors.log` 的 `attempts`。
-- **只上传、不发消息的探测**：`python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]`
-  用随机数据走 getuploadurl + CDN 上传，不调 sendmessage，对方微信里什么都看不到。用来找大小门槛、
-  看上传速度，不打扰用户。
+- **只上传、不发消息的探测**：`python3 cli.py upload-probe <KB 或 文件路径> [...] [--kind file|video|image]`
+  走 getuploadurl + CDN 上传，不调 sendmessage，对方微信里什么都看不到。参数是数字时用随机数据，
+  是文件路径时用文件真实内容。随机数据只适合 `--kind file`：服务端拿得到 aeskey 和明文 MD5，
+  视频类型可能校验内容，随机数据当视频传会被拒（实测全部 HTTP 500），测视频要用真实视频文件。
 - **发送重试在脚本里做**：sendmessage 断线用同一个 client_id 共试 3 次（服务端按 client_id 去重，
   不会发重）；getuploadurl 断线退避重试共 3 次；CDN 上传失败共试 3 次（4xx 立即放弃）。
 - **脚本主动发送**：`send` 的 context_token 写 `auto`，用该用户最近一次消息留下的 token，
