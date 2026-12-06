@@ -19,6 +19,15 @@
     （Python 标准库没有 AES），填充与校验在本文件里自己做。
   - bot_token 只存本地 credentials.json（0600 权限），任何地方都不打印 token 值。
   - 收消息是纯 HTTP 长轮询，不经过 Muse、不消耗任何 token；只有真收到消息时才需要唤醒 Muse。
+
+传输可靠性（旧桥实测验证过的三项机制，按其语义在本文件重新实现）：
+  - 发送带 client_id（请求体 msg.client_id），服务端按它去重：传输失败用
+    同一个 client_id 重试 1 次，不会发重；应用错误不重试。带幂等键的发送
+    由 cli.py 先把意图落盘、跨调用复用同一 client_id。
+  - -14 先 stale 后 expired：1 小时回退窗口内只报 stale（继续轮询），
+    持续超窗才判失效；任何一次成功调用清掉 stale 标记。
+  - 幂等请求（取码、查状态、媒体下载）传输失败退避重试共 3 次（间隔 2/4 秒）；
+    getupdates 长轮询不做内重试，靠调用方下一轮。
 """
 
 from __future__ import annotations
@@ -53,8 +62,22 @@ LONG_POLL_TIMEOUT = 45   # getupdates
 QR_STATUS_TIMEOUT = 45   # get_qrcode_status
 REQUEST_TIMEOUT = 20     # 其他普通请求
 
-# 服务端返回 ret 或 errcode 为 -14：登录态失效，只能重新扫码。
+# 服务端返回 ret 或 errcode 为 -14：登录态异常。不是一出现就判失效：
+# 先按 stale 处理（见 TOKEN_STALE_WINDOW），持续超过窗口才判失效需重扫。
 SESSION_EXPIRED_ERRCODE = -14
+
+# -14 stale 回退窗口（秒）与标记文件：窗口内只报 stale、不判失效；
+# 任何一次成功调用清掉标记，下一轮 -14 重新起算新窗口。
+TOKEN_STALE_WINDOW = 3600
+TOKEN_STALE_PATH = os.path.join(HERE, "token_stale.json")
+
+# sendmessage 的传输重试：断连/超时（没拿到有效响应）用同一个 client_id
+# 只重试 1 次，间隔 5 秒；服务端按 client_id 去重，重试不会发重。
+SEND_ATTEMPTS = 2
+SEND_RETRY_DELAY_S = 5
+
+# 幂等请求（取码、查状态、媒体下载）的传输重试：共 3 次，间隔 2 秒、4 秒。
+TRANSPORT_ATTEMPTS = 3
 
 # 消息与条目类型（协议常量）
 MSG_TYPE_USER = 1
@@ -182,8 +205,66 @@ class ILinkTimeout(ILinkError):
     """客户端等待超时。对长轮询接口来说这是正常情况，不算错误。"""
 
 
+class ILinkTransportError(ILinkError):
+    """传输层失败：根本没拿到有效响应（断连、连接重置、HTTP 错误状态）。
+    与应用错误（响应已收到、ret/errcode 非 0）相对：幂等请求可以退避重试，
+    发送可以同 client_id 重试；应用错误一律不重试。"""
+
+
+class ILinkTokenStale(ILinkError):
+    """-14 在 1 小时回退窗口内：登录态先按 stale 处理（继续轮询），
+    还不能判失效。持续超过窗口才升级为 ILinkSessionExpired。"""
+
+
 class ILinkSessionExpired(ILinkError):
-    """服务端返回 -14：bot_token 已失效，必须重新扫码登录。"""
+    """服务端返回 -14 且持续超过回退窗口：bot_token 已失效，必须重新扫码登录。"""
+
+
+# ---------- -14 stale 追踪（跨进程靠 token_stale.json 落盘） ----------
+
+def _note_token_stale() -> int:
+    """记一次 -14，返回距本轮 streak 首次出现 -14 的秒数（首次为 0）。
+    标记只存首次时间：窗口按 streak 起点算，持续期间不滑动、不续期。"""
+    now = int(time.time())
+    first = now
+    try:
+        first = int(_read_json(TOKEN_STALE_PATH).get("first_seen", now))
+    except Exception:
+        first = now
+    try:
+        _write_private_json(TOKEN_STALE_PATH, {"first_seen": first})
+    except Exception:
+        pass
+    return now - first
+
+
+def _clear_token_stale() -> None:
+    """清掉 stale 标记：任何一次成功调用都证明 token 已恢复，
+    下一轮 -14 重新起算一个新窗口。"""
+    try:
+        os.remove(TOKEN_STALE_PATH)
+    except OSError:
+        pass
+
+
+def _retry_on_transport(fn, retry_timeouts: bool = True):
+    """幂等请求的传输重试：没拿到有效响应时退避重试，共 3 次（间隔 2 秒、4 秒）。
+    拿到了响应、但 ret/errcode 非 0 的应用错误由 _check 抛普通 ILinkError，
+    不在这里重试。retry_timeouts=False 时等待超时直接向上抛（查扫码状态的
+    长轮询靠超时判断"还没扫"，不能在里面空转重试）。"""
+    last_error = None
+    for attempt in range(TRANSPORT_ATTEMPTS):
+        try:
+            return fn()
+        except ILinkTransportError as e:
+            last_error = e
+        except ILinkTimeout as e:
+            if not retry_timeouts:
+                raise
+            last_error = e
+        if attempt < TRANSPORT_ATTEMPTS - 1:
+            time.sleep(2 * (attempt + 1))
+    raise last_error
 
 
 class ILinkClient:
@@ -223,20 +304,23 @@ class ILinkClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         # urllib 的异常不统一：连接阶段超时包成 URLError，读响应阶段超时是原始 TimeoutError，
         # 连接被重置是 ConnectionResetError / RemoteDisconnected，断流是 IncompleteRead。
-        # 这里全部收口成 ILinkError / ILinkTimeout，调用方只需要处理这两种。
+        # 这里收口成三类：等待超时 ILinkTimeout；没拿到有效响应的传输失败
+        # ILinkTransportError（含 HTTP 错误状态——那种情况下同样没有可用的
+        # JSON 响应）；响应已收到但不是 JSON 才是普通 ILinkError。
+        # 调用方按这三类决定重试与否，应用错误（_check 抛的）一律不重试。
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
-            raise ILinkError(f"HTTP {e.code} on {path}") from e
+            raise ILinkTransportError(f"HTTP {e.code} on {path}") from e
         except urllib.error.URLError as e:
             if isinstance(e.reason, (TimeoutError, socket.timeout)):
                 raise ILinkTimeout(f"等待超时 on {path}") from e
-            raise ILinkError(f"网络错误 on {path}: {e.reason}") from e
+            raise ILinkTransportError(f"网络错误 on {path}: {e.reason}") from e
         except (TimeoutError, socket.timeout) as e:
             raise ILinkTimeout(f"等待超时 on {path}") from e
         except (OSError, http.client.HTTPException) as e:
-            raise ILinkError(f"连接异常 on {path}: {type(e).__name__}") from e
+            raise ILinkTransportError(f"连接异常 on {path}: {type(e).__name__}") from e
         try:
             return json.loads(raw.decode("utf-8")) if raw else {}
         except ValueError as e:
@@ -244,10 +328,18 @@ class ILinkClient:
 
     @staticmethod
     def _check(resp: dict, path: str) -> None:
-        """官方插件同时检查 ret 和 errcode 两个字段，任一非 0 即为出错；-14 为登录态失效。"""
+        """官方插件同时检查 ret 和 errcode 两个字段，任一非 0 即为出错。
+        -14 不是一出现就判失效：先按 stale 处理——1 小时回退窗口内抛
+        ILinkTokenStale（继续轮询、不告警），持续超过窗口才抛
+        ILinkSessionExpired；任何一次成功调用都会清掉 stale 标记
+        （见 get_updates 与 _send_item 的成功路径）。"""
         ret, errcode = resp.get("ret"), resp.get("errcode")
         if SESSION_EXPIRED_ERRCODE in (ret, errcode):
-            raise ILinkSessionExpired(f"{path} 返回 -14，登录态已失效，需要重新扫码")
+            if _note_token_stale() < TOKEN_STALE_WINDOW:
+                raise ILinkTokenStale(f"{path} 返回 -14（stale 窗口内），暂不判失效")
+            _clear_token_stale()
+            raise ILinkSessionExpired(
+                f"{path} 返回 -14 且持续超过 1 小时，登录态已失效，需要重新扫码")
         if ret not in (0, None) or errcode not in (0, None):
             raise ILinkError(f"{path} 返回 ret={ret} errcode={errcode} errmsg={resp.get('errmsg')}")
 
@@ -270,17 +362,19 @@ class ILinkClient:
                 body = b""
             return e.code, hdrs, body
         except urllib.error.URLError as e:
-            raise ILinkError(f"CDN 请求失败：{e.reason}") from e
+            raise ILinkTransportError(f"CDN 请求失败：{e.reason}") from e
         except (TimeoutError, socket.timeout, OSError, http.client.HTTPException) as e:
-            raise ILinkError(f"CDN 请求失败：{type(e).__name__}") from e
+            raise ILinkTransportError(f"CDN 请求失败：{type(e).__name__}") from e
 
     # ---------- 登录：取码 + 查状态 ----------
 
     def get_qrcode(self) -> dict:
         """取登录二维码。返回 {qrcode, qrcode_img_content}；接口本身不返回有效期字段，
-        二维码过期以查状态接口返回 expired 为准。"""
-        resp = self._request("GET", "/ilink/bot/get_bot_qrcode?bot_type=3",
-                             base=self.login_base_url)
+        二维码过期以查状态接口返回 expired 为准。取码是幂等请求：传输失败
+        （没拿到有效响应）退避重试共 3 次，拿到了响应但内容不对不重试。"""
+        resp = _retry_on_transport(lambda: self._request(
+            "GET", "/ilink/bot/get_bot_qrcode?bot_type=3",
+            base=self.login_base_url))
         if not resp.get("qrcode"):
             raise ILinkError(f"取码失败，响应无 qrcode 字段：{list(resp.keys())}")
         return resp
@@ -288,12 +382,15 @@ class ILinkClient:
     def get_qrcode_status(self, qrcode: str) -> dict:
         """查扫码状态：wait（未扫）→ scaned（已扫未确认）→ confirmed（已确认）/ expired。
         这是长轮询接口：服务端会挂住连接等状态变化。客户端等待超时按 wait 处理，
-        和官方插件一致。confirmed 的响应里带 bot_token，存凭据由 wait_for_login() 做。"""
+        和官方插件一致。confirmed 的响应里带 bot_token，存凭据由 wait_for_login() 做。
+        传输失败同样退避重试 3 次，但等待超时不重试——超时就意味着"还没扫"。"""
         path = "/ilink/bot/get_qrcode_status?qrcode=" + urllib.parse.quote(qrcode, safe="")
         try:
-            return self._request("GET", path, timeout=QR_STATUS_TIMEOUT,
-                                 base=self.login_base_url,
-                                 extra_headers={"iLink-App-ClientVersion": "1"})
+            return _retry_on_transport(
+                lambda: self._request("GET", path, timeout=QR_STATUS_TIMEOUT,
+                                      base=self.login_base_url,
+                                      extra_headers={"iLink-App-ClientVersion": "1"}),
+                retry_timeouts=False)
         except ILinkTimeout:
             return {"status": "wait"}
 
@@ -390,7 +487,8 @@ class ILinkClient:
         - 客户端等待超时视为"这一轮没有消息"，返回空列表，游标不变（与官方插件一致）。
         - 游标 get_updates_buf 在内存里前进，下一轮请求带新游标；
           落盘交给调用方处理完消息后调 commit()。
-        - 网络错误抛 ILinkError，登录态失效抛 ILinkSessionExpired。"""
+        - 传输错误抛 ILinkTransportError（本轮不做内重试，靠调用方下一轮）；
+          -14 窗口内抛 ILinkTokenStale、持续超窗抛 ILinkSessionExpired。"""
         path = "/ilink/bot/getupdates"
         try:
             resp = self._request(
@@ -401,6 +499,7 @@ class ILinkClient:
         except ILinkTimeout:
             return []
         self._check(resp, path)
+        _clear_token_stale()  # 成功调用：token 健康，清掉 -14 stale 标记
         if resp.get("get_updates_buf"):
             self.get_updates_buf = resp["get_updates_buf"]
         msgs = [self.parse_message(m) for m in resp.get("msgs") or []]
@@ -446,14 +545,22 @@ class ILinkClient:
             raise ILinkError("没有可用的 context_token：对方还没发过消息，无法发送")
         return ctx
 
-    def _send_item(self, to_user_id: str, item: dict, context_token: str) -> dict:
+    def _send_item(self, to_user_id: str, item: dict, context_token: str,
+                   client_id: str | None = None) -> dict:
         """发一条只含单个 item 的消息。协议规定一条消息只能放一个 item，
-        文本和媒体混在一发会被服务端以 ret=-2 拒绝（官方插件同样逐个发）。"""
+        文本和媒体混在一发会被服务端以 ret=-2 拒绝（官方插件同样逐个发）。
+
+        可靠性（旧桥实测验证过的机制）：client_id 写在请求体 msg.client_id，
+        服务端按它去重。传输失败（断连/超时、没拿到有效响应）时用同一个
+        client_id 重试 1 次——哪怕第一次其实已送达，重试也会被服务端
+        去重挡下，不会发重；拿到了响应但 ret/errcode 非 0 的应用错误
+        不重试、直接由 _check 抛出。client_id 由调用方传入时跨调用复用
+        （带幂等键的发送靠它兜底，见 cli.py 的发送账本）；不传则现生成。"""
         body = {
             "msg": {
                 "from_user_id": "",
                 "to_user_id": to_user_id,
-                "client_id": uuid.uuid4().hex,
+                "client_id": client_id or uuid.uuid4().hex,
                 "message_type": MSG_TYPE_BOT,
                 "message_state": MSG_STATE_COMPLETE,
                 "item_list": [item],
@@ -462,11 +569,22 @@ class ILinkClient:
             "base_info": {"channel_version": CHANNEL_VERSION},
         }
         path = "/ilink/bot/sendmessage"
-        resp = self._request("POST", path, body=body, auth=True)
-        self._check(resp, path)
-        return resp
+        last_error = None
+        for attempt in range(SEND_ATTEMPTS):
+            try:
+                resp = self._request("POST", path, body=body, auth=True)
+            except (ILinkTimeout, ILinkTransportError) as e:
+                last_error = e
+                if attempt + 1 < SEND_ATTEMPTS:
+                    time.sleep(SEND_RETRY_DELAY_S)
+                continue
+            self._check(resp, path)
+            _clear_token_stale()  # 发送成功同样证明 token 健康
+            return resp
+        raise last_error
 
-    def send_text(self, to_user_id: str, text: str, context_token: str | None = None) -> dict:
+    def send_text(self, to_user_id: str, text: str, context_token: str | None = None,
+                  client_id: str | None = None) -> dict:
         """发一条文本。context_token 是硬性要求：协议规定 sendmessage 必须带会话的
         context_token，这个 token 只随用户发来的消息到达，所以本质上只能「回复」，
         不能凭空对一个从没说过话的用户发起会话。
@@ -477,7 +595,8 @@ class ILinkClient:
         缺字段时接口可能返回成功但消息不投递。"""
         ctx = self._resolve_context(to_user_id, context_token)
         return self._send_item(to_user_id,
-                               {"type": ITEM_TEXT, "text_item": {"text": text}}, ctx)
+                               {"type": ITEM_TEXT, "text_item": {"text": text}}, ctx,
+                               client_id=client_id)
 
     def reply(self, msg: dict, text: str) -> dict:
         """回复一条收到的消息：收件人和 context_token 都取自该消息本身。"""
@@ -503,7 +622,20 @@ class ILinkClient:
                 raise ILinkError("媒体条目缺少 encrypt_query_param，无法下载")
             url = (CDN_BASE_URL + "/download?encrypted_query_param="
                    + urllib.parse.quote(eqp, safe=""))
-        status, _headers, body = self._http_bytes("GET", url)
+        # 下载是幂等请求：网络层失败（_http_bytes 只对没拿到响应抛错）
+        # 退避重试共 3 次；HTTP 状态非 200 是服务端给了明确答复，不重试。
+        status, body = None, b""
+        last_error = None
+        for attempt in range(TRANSPORT_ATTEMPTS):
+            try:
+                status, _headers, body = self._http_bytes("GET", url)
+                break
+            except ILinkError as e:
+                last_error = e
+                if attempt + 1 < TRANSPORT_ATTEMPTS:
+                    time.sleep(2 * (attempt + 1))
+        else:
+            raise last_error
         if status != 200:
             raise ILinkError(f"CDN 下载失败：HTTP {status}")
         key = parse_aes_key(aeskey) or parse_aes_key(media.get("aes_key"))
@@ -572,7 +704,8 @@ class ILinkClient:
 
     def send_media(self, to_user_id: str, data: bytes, kind: str,
                    file_name: str | None = None,
-                   context_token: str | None = None) -> dict:
+                   context_token: str | None = None,
+                   client_id: str | None = None) -> dict:
         """发送一个媒体文件（kind：image / file / video），data 为文件明文字节。
         流程：随机生成本次专属 AES 密钥与 filekey → getuploadurl → 加密后 POST 到
         CDN 拿到下载参数 → sendmessage 发出媒体条目。条目组包按官方插件公开行为：
@@ -609,4 +742,4 @@ class ILinkClient:
                     "file_item": {"media": media_ref,
                                   "file_name": file_name or "file",
                                   "len": str(len(data))}}
-        return self._send_item(to_user_id, item, ctx)
+        return self._send_item(to_user_id, item, ctx, client_id=client_id)

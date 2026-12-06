@@ -11,7 +11,10 @@
                           队列条目带 media_path，下载失败带 media_error
   python3 cli.py send <to> <context_token> [文本 | -] [--key <幂等键>]
                           发一条文本；文本为 - 或省略时从 stdin 读；
-                          --key 与旧桥同义：同 key 已发过则打印 SEND_ALREADY_SENT
+                          --key 与旧桥同义：同 key 已发过则打印 SEND_ALREADY_SENT；
+                          未发过的 key 先把发送意图（含固定 client_id）落盘再发，
+                          断连时客户端内部用同一 client_id 重试 1 次（服务端
+                          按 client_id 去重，不会发重）
   python3 cli.py send <to> <context_token> --file <路径> --kind image|file|video
                           [--key <幂等键>] [文本]
                           发一个媒体文件（走 CDN 上传）；给了文本时先单独
@@ -22,16 +25,20 @@
 媒体消息会下载解密落盘并打印路径。Ctrl+C 退出。
 收消息循环是纯 HTTP 长轮询，不消耗任何 token。
 
-退出码：0 正常；1 登录失败或出错；2 用法错误；3 登录态失效（-14），需要重新扫码。
+退出码：0 正常；1 登录失败或出错；2 用法错误；
+3 登录态失效（-14 持续超过 1 小时），需要重新扫码；
+4 登录态 stale（-14 在 1 小时回退窗口内），继续轮询即可，不用扫码、不要告警。
 """
 
 import json
 import os
 import sys
 import time
+import uuid
 
-from ilink_client import (ILinkClient, ILinkError, ILinkSessionExpired, HERE,
-                          MEDIA_DIR, ITEM_TEXT, ITEM_VOICE)
+from ilink_client import (ILinkClient, ILinkError, ILinkSessionExpired,
+                          ILinkTokenStale, HERE, MEDIA_DIR, ITEM_TEXT,
+                          ITEM_VOICE)
 
 QR_IMAGE_PATH = os.path.join(HERE, "qrcode.png")
 QR_URL_PATH = os.path.join(HERE, "qrcode.url.txt")
@@ -45,10 +52,14 @@ BACKOFF_DELAY_S = 30
 MAX_CONSECUTIVE_FAILURES = 3
 
 EXIT_SESSION_EXPIRED = 3
+EXIT_TOKEN_STALE = 4
 
 # poll 写出的待处理队列，与旧桥流水线同一个文件、同一格式（{"msgs": [...]}）。
 PENDING_PATH = os.path.join(os.path.expanduser("~"), "hooks", "state", "ilink-pending.json")
-# send 的幂等键账本（旧桥 --key 语义的最小复刻）：key -> 发送时间戳。
+# send 的幂等键账本：key -> {"client_id", "status": intent|sent, "at"}。
+# 发送前先落 intent（意图 + 固定 client_id），确认成功才标 sent；
+# 同 key 重入：已 sent 直接跳过，未 sent 复用原 client_id 继续发。
+# （旧格式 key -> 时间戳是更早的版本留下的，读到时按已 sent 对待。）
 SENT_KEYS_PATH = os.path.join(HERE, "sent-keys.json")
 
 
@@ -113,6 +124,11 @@ def do_serve(client: ILinkClient) -> int:
     while True:
         try:
             msgs = client.get_updates()
+        except ILinkTokenStale:
+            # -14 在窗口内：不是失效，歇一下继续守着，等它自己恢复或超窗判失效
+            print("登录态 stale（-14 窗口内），继续轮询。")
+            time.sleep(RETRY_DELAY_S)
+            continue
         except ILinkSessionExpired:
             return _session_expired(client)
         except ILinkError as e:
@@ -218,9 +234,14 @@ def do_poll(client: ILinkClient) -> int:
     """一次性拉取（旧流水线同款）：调一次 getupdates，有新消息就按旧队列
     格式合并写进 ilink-pending.json，写成功后才落盘游标（client.commit），
     然后退出。顺序与旧桥一致：先落盘、后提交——崩溃只会重拉，不丢消息。
-    登录态失效打印 TOKEN_EXPIRED 并以退出码 3 退出，供 hook 脚本走告警流程。"""
+    -14 的两种结局分开报：窗口内是 stale——打印 TOKEN_STALE、退出码 4，
+    不动凭据，hook 只安静继续轮询；持续超过 1 小时才判失效——打印
+    TOKEN_EXPIRED、退出码 3，hook 走告警流程请用户重新扫码。"""
     try:
         msgs = client.get_updates()
+    except ILinkTokenStale:
+        print("TOKEN_STALE")
+        return EXIT_TOKEN_STALE
     except ILinkSessionExpired:
         client.mark_session_expired()
         print("TOKEN_EXPIRED")
@@ -267,15 +288,29 @@ def do_poll(client: ILinkClient) -> int:
     return 0
 
 
-def _load_sent_keys() -> dict:
+def _load_send_ledger() -> dict:
+    """读发送账本。文件不存在读作空账本；存在但解析不了直接抛错——
+    带 key 的发送宁可中止，也不能把坏账本当空账本继续：那会忘掉已经
+    发过的记录、换一个新 client_id 重发，服务端去重就兜不住了。"""
     if not os.path.exists(SENT_KEYS_PATH):
         return {}
-    try:
-        with open(SENT_KEYS_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except ValueError:
-        return {}
+    with open(SENT_KEYS_PATH, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("发送账本不是 JSON 对象")
+    return data
+
+
+def _save_send_ledger(book: dict) -> None:
+    """原子写发送账本（临时文件 + 改名）；超过 500 条时按时间丢最旧的。"""
+    if len(book) > 500:
+        def _at(entry):
+            return entry.get("at", 0) if isinstance(entry, dict) else entry
+        book = dict(sorted(book.items(), key=lambda kv: _at(kv[1]))[-500:])
+    tmp = SENT_KEYS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(book, f, ensure_ascii=False)
+    os.replace(tmp, SENT_KEYS_PATH)
 
 
 def do_send(client: ILinkClient, to_user_id: str, context_token: str,
@@ -284,12 +319,46 @@ def do_send(client: ILinkClient, to_user_id: str, context_token: str,
     """按旧 worker 的调用方式发送：收件人 + 该消息的 context_token。
     纯文本就发文本；带 file_path 时发媒体文件（kind 为 image / file / video），
     同时给了文本就先单独发文本、再发媒体（协议不许文本与媒体同发一条）。
-    带 --key 时与旧桥同义：同 key 已成功发过，打印 SEND_ALREADY_SENT 不再发；
-    key 在整组发送全部成功后才记账。"""
-    keys = _load_sent_keys() if key else {}
-    if key and key in keys:
-        print("SEND_ALREADY_SENT")
-        return 0
+
+    带 --key 时是旧桥验证过的意图账本流程：
+    - 同 key 已标 sent（或旧格式的时间戳记录）→ 打印 SEND_ALREADY_SENT，不再发；
+    - 否则先把意图 {client_id, status: intent} 落盘，再开始发送——意图
+      落不了盘就中止，绝不用一个没记录的 client_id 去发；
+    - 整组发送全部确认成功后才把账本标 sent；中途失败账本停在 intent，
+      同 key 重入时复用同一个 client_id 继续发，服务端按 client_id 去重，
+      已送达的那部分不会重复投递。
+    一次调用发多条（文本 + 媒体）时，每条的 client_id 由账本 client_id
+    按顺序派生（-1、-2…），保证重入时每条都对回原来那个 id。"""
+    client_id = None
+    book = {}
+    if key:
+        try:
+            book = _load_send_ledger()
+        except (ValueError, OSError) as e:
+            print(f"LEDGER_CORRUPT: 发送账本读不了（{e}），已中止发送")
+            return 1
+        entry = book.get(key)
+        if isinstance(entry, int) or (isinstance(entry, dict)
+                                      and entry.get("status") == "sent"):
+            print("SEND_ALREADY_SENT")
+            return 0
+        if isinstance(entry, dict) and entry.get("client_id"):
+            client_id = entry["client_id"]
+        else:
+            client_id = uuid.uuid4().hex
+            book[key] = {"client_id": client_id, "status": "intent",
+                         "at": int(time.time())}
+            try:
+                _save_send_ledger(book)
+            except OSError as e:
+                print(f"LEDGER_ERROR: 发送意图落盘失败（{e}），已中止发送")
+                return 1
+
+    def part_id(n: int) -> str | None:
+        # 无 key 时返回 None，客户端为每条现生成 client_id（其内部的
+        # 传输重试仍复用同一个）；有 key 时按条号派生，重入可复现。
+        return f"{client_id}-{n}" if client_id else None
+
     try:
         if file_path:
             try:
@@ -298,13 +367,22 @@ def do_send(client: ILinkClient, to_user_id: str, context_token: str,
             except OSError as e:
                 print(f"SEND_FAILED: 读不到文件 {file_path}：{e}")
                 return 1
+            part = 0
             if text:
-                client.send_text(to_user_id, text, context_token=context_token)
+                part += 1
+                client.send_text(to_user_id, text, context_token=context_token,
+                                 client_id=part_id(part))
+            part += 1
             client.send_media(to_user_id, data, kind,
                               file_name=os.path.basename(file_path),
-                              context_token=context_token)
+                              context_token=context_token,
+                              client_id=part_id(part))
         else:
-            client.send_text(to_user_id, text, context_token=context_token)
+            client.send_text(to_user_id, text, context_token=context_token,
+                             client_id=part_id(1))
+    except ILinkTokenStale:
+        print("TOKEN_STALE")
+        return EXIT_TOKEN_STALE
     except ILinkSessionExpired:
         print("TOKEN_EXPIRED")
         return EXIT_SESSION_EXPIRED
@@ -312,13 +390,15 @@ def do_send(client: ILinkClient, to_user_id: str, context_token: str,
         print(f"SEND_FAILED: {e}")
         return 1
     if key:
-        keys[key] = int(time.time())
-        if len(keys) > 500:
-            keys = dict(list(keys.items())[-500:])
-        tmp = SENT_KEYS_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(keys, f, ensure_ascii=False)
-        os.replace(tmp, SENT_KEYS_PATH)
+        book[key] = {"client_id": client_id, "status": "sent",
+                     "at": int(time.time())}
+        try:
+            _save_send_ledger(book)
+        except OSError as e:
+            # 消息已送达但账本没标上：报未确认而不是成功。之后同 key
+            # 重入会复用同一 client_id，服务端去重兜底，不会发重。
+            print(f"LEDGER_WRITE_FAILED: {e}")
+            return 1
     print("SEND_OK")
     return 0
 

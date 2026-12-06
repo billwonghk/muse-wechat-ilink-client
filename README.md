@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | `GET /ilink/bot/get_bot_qrcode?bot_type=3` | 取登录二维码 | 返回 `qrcode`（查状态用）和 `qrcode_img_content`（liteapp 链接，把它编码成二维码供微信扫）。响应**不带有效期字段**，过期只能靠查状态接口感知 |
 | `GET /ilink/bot/get_qrcode_status?qrcode=...` | 查扫码状态 | **长轮询**：服务端挂住连接等状态变化，客户端等 45 秒（官方插件 35 秒 + 10 秒余量），超时按 `wait` 处理。状态流转 `wait → scaned → confirmed`（或 `expired`）；confirmed 时返回 `bot_token`、`ilink_bot_id`、`ilink_user_id`、`baseurl`。请求头带 `iLink-App-ClientVersion: 1` |
-| `POST /ilink/bot/getupdates` | 长轮询收消息 | 服务端挂住连接约 35 秒，有消息立即返回；客户端等 45 秒，超时视为本轮无消息。返回 `ret` 或 `errcode` 为 -14 表示登录态失效，必须重新扫码。请求带上次响应给的 `get_updates_buf` 游标，防丢防重；每条消息带自己的 `context_token` |
+| `POST /ilink/bot/getupdates` | 长轮询收消息 | 服务端挂住连接约 35 秒，有消息立即返回；客户端等 45 秒，超时视为本轮无消息。返回 `ret` 或 `errcode` 为 -14 是登录态异常：先按 stale 处理（1 小时窗口内继续轮询、不判失效），持续超窗才判失效需重新扫码，详见「传输可靠性」。请求带上次响应给的 `get_updates_buf` 游标，防丢防重；每条消息带自己的 `context_token` |
 | `POST /ilink/bot/sendmessage` | 发消息 | 请求体还要带 `msg.from_user_id`（空串）和外层 `base_info`，与官方插件一致。必须带该会话的 `context_token`，所以本质是「回复」：对方没发过消息就没有 token 可用。主动推送靠对方最近一次消息留下的 token（本客户端缓存在 state.json），它会失效，失效只能等对方再发一条消息刷新。一条消息只能放一个 item，文本与媒体不能同发一条（服务端 ret=-2） |
 | `POST /ilink/bot/getuploadurl` | 发媒体前拿上传参数 | 带 filekey（随机 hex）、media_type（图 1 / 视频 2 / 文件 3）、明文大小与 MD5、填充后密文字节数、aeskey（hex）；返回 `upload_param` 与可选的 `upload_full_url` |
 
@@ -53,16 +53,42 @@
   带 context_token 回复、媒体下载解密（`download_media`）、媒体上传发送（`get_upload_url` /
   `send_media`）。bot_token 存同目录 `credentials.json`，收消息游标与最近 context_token
   存 `state.json`，两个文件都是 0600 权限；代码任何地方都不打印 token 值。
-  网络超时、连接重置等异常统一收口为 `ILinkError`，登录态失效单独抛 `ILinkSessionExpired`。
+  异常按性质收口：没拿到有效响应的传输失败是 `ILinkTransportError`、等待超时是
+  `ILinkTimeout`、-14 窗口内是 `ILinkTokenStale`、-14 超窗判失效是 `ILinkSessionExpired`，
+  其余（响应已收到但 ret/errcode 非 0 等）是普通 `ILinkError`。
   游标在内存里前进，调用方处理完一批消息后调 `commit()` 才落盘：中途崩溃重启，服务端会重发这一批，不丢消息。
 - `cli.py` — 最小命令行入口：
   - `python3 cli.py` 完整流程（没登录先登录，然后进收消息循环）
   - `python3 cli.py login` 只扫码登录（码过期自动换新：第一张码 + 最多再换 3 次）
   - `python3 cli.py serve` 只进收消息循环：收到文本消息回一句固定测试回复；媒体消息下载落盘并打印路径。出错 2 秒后重试，连续 3 次失败退避 30 秒（与官方插件一致）；登录态失效时停止循环，退出码 3，提示重新扫码
-  - `python3 cli.py poll` 一次性拉取（正式流水线用）：新消息写进 `~/hooks/state/ilink-pending.json`，其中图片/文件/视频先下载解密到 `media/` 子目录，队列条目带 `media_path`（失败带 `media_error`，如实标记不吞）
-  - `python3 cli.py send <to> <ctx> [文本|-] [--key 幂等键]` 发文本；`send <to> <ctx> --file <路径> --kind image|file|video [--key 幂等键] [文本]` 发媒体文件（给了文本先单独发文本、再发媒体）
+  - `python3 cli.py poll` 一次性拉取（正式流水线用）：新消息写进 `~/hooks/state/ilink-pending.json`，其中图片/文件/视频先下载解密到 `media/` 子目录，队列条目带 `media_path`（失败带 `media_error`，如实标记不吞）。退出码区分 -14 的两种结局：stale 时打印 `TOKEN_STALE`、退出码 4（钩子只安静继续轮询）；真失效时打印 `TOKEN_EXPIRED`、退出码 3（钩子走告警）
+  - `python3 cli.py send <to> <ctx> [文本|-] [--key 幂等键]` 发文本；`send <to> <ctx> --file <路径> --kind image|file|video [--key 幂等键] [文本]` 发媒体文件（给了文本先单独发文本、再发媒体）。带 key 时先把发送意图落盘再发，规则见「传输可靠性」
   - `python3 cli.py qr` 只取一次二维码存图（连通性自检）
-- 运行时生成的文件：`credentials.json`、`state.json`、`qrcode.png`、下载的媒体目录 `media/`（都在本目录，不入库）。
+- 运行时生成的文件：`credentials.json`、`state.json`、`sent-keys.json`（发送账本）、
+  `token_stale.json`（-14 stale 标记）、`qrcode.png`、下载的媒体目录 `media/`（都在本目录，不入库）。
+
+## 传输可靠性
+
+三项机制，都是旧桥在生产里实测验证过的，这里按同样的语义用自己的代码实现：
+
+- **发送不重复（client_id 去重 + 意图账本）**：每次 `sendmessage` 的请求体都带
+  `msg.client_id`，服务端按它去重。发送遇到传输失败（断连/超时、没拿到有效响应）时，
+  客户端用**同一个** client_id 自动重试 1 次（间隔 5 秒）——哪怕第一次其实已送达，
+  重试也会被服务端去重挡下，不会发重；拿到了响应但 `ret`/`errcode` 非 0 的应用错误
+  不重试。用 `--key` 发送时再加一层账本（`sent-keys.json`）：发送前先把意图
+  `{client_id, status: intent}` 落盘，全部确认成功才标 `sent`；同 key 再次调用时，
+  已 `sent` 直接打印 `SEND_ALREADY_SENT` 跳过，未 `sent` 复用原 client_id 继续发。
+  一次调用发多条（文本 + 媒体）时，每条的 client_id 按顺序派生（`-1`、`-2`…），
+  重入时逐条对回原 id。账本损坏时带 key 的发送直接中止，不冒换新 id 重发的风险。
+- **-14 先 stale、后 expired**：服务端返回 -14 不等于立刻失效。客户端把首次出现
+  -14 的时间记在 `token_stale.json` 里：1 小时回退窗口内只报 stale（`poll` 打印
+  `TOKEN_STALE`、退出码 4，钩子安静继续轮询，不告警、不动凭据）；-14 持续超过
+  1 小时才判真失效（`TOKEN_EXPIRED`、退出码 3，才需要重新扫码）。任何一次成功
+  调用（收消息或发消息）都会清掉 stale 标记，下一轮 -14 重新起算新窗口。
+- **幂等请求有限重试**：取码、查扫码状态、媒体下载这类可安全重做的请求，传输
+  失败时退避重试共 3 次（间隔 2 秒、4 秒）；拿到响应后的应用错误不重试。
+  `getupdates` 长轮询不做内重试——一轮失败就退出，靠钩子下一轮再拉，断连
+  也不会被误报成 -14 或其他应用错误。
 
 ## 边界与说明（如实）
 
