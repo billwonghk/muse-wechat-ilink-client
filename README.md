@@ -17,6 +17,7 @@
 - `ilink_client.py`、`cli.py`：客户端本体（纯 Python 标准库），说明见下文。
 - `hook/ilink-watch.sh`：钩子脚本（每 5 秒触发、单实例锁、消息队列与告警处理），注册成钩子后负责把新消息送进微信专用旁聊。
 - `hook/ilink-warm-wait.sh`：回复后守候脚本。worker 回完一条后运行它守候，连续聊天不用每条都冷启动。
+- `hook/media-size-test.sh`：视频大小测试脚本。把一段视频压成几个大小逐个发给主人，找出从多大开始发不出去（会真的发消息，跑前须主人同意）。
 
 ---
 
@@ -114,6 +115,27 @@
   30 分钟）。守候期间它每 5 秒刷新 `~/hooks/state/ilink-warm.json` 的心跳并看队列；钩子看到心跳
   新鲜（45 秒内）就只落盘、不重复唤醒，守候中的 worker 几秒内自己认领，跳过冷启动。worker
   死掉后心跳过期，钩子自动恢复唤醒。守候只是 shell 脚本看本地文件，不调模型、不耗 token。
+
+## 省 token 与可观测性
+
+原则：能用脚本做的都用脚本做，只有真要理解和回复消息时才唤醒 Muse。
+
+- **按批次唤醒**：同一批消息（以队列第一条的 message_id 认）只唤醒一次。超过 180 秒没人认领、
+  且没有 worker 在干活（`ilink-processing.json` 不存在），才补唤醒一次，并在 `poll.log` 记
+  `REWAKE`。改之前积压期间每 5 秒唤醒一次，在旁聊里堆出大量空转回合。180 秒按冷启动 1~3 分钟的
+  上限定，可用环境变量 `ILINK_REWAKE_S` 调。
+- **断线在脚本里重拉**：一次 `poll` 内 getupdates 断线，隔 2 秒重拉，最多 3 次、只在已用时间不到
+  60 秒时重拉（最坏 45+2+45 秒，在钩子 120 秒封顶内）。断线时游标没前进，重拉不会丢消息。
+- **轮询指标** `poll-metrics.log`：每次 getupdates 一行（时间、ok/empty/disconnect、耗时秒、条数、
+  错误摘要）。用来算失败率，看断线前挂了多少秒：集中在固定秒数多半是出网通道的空闲超时，
+  分散则更像网络或出口切换。超过 4 MB 只留后一半。
+- **发送失败完整记录** `send-errors.log`：每次失败一行 JSON，记卡在哪一段
+  （getuploadurl / cdn_upload / sendmessage）、文件字节数、已上传密文字节数、HTTP 状态、
+  耗时和错误原文。`send` 的输出也带阶段：`SEND_FAILED[cdn_upload]: …`。
+- **发送重试在脚本里做**：sendmessage 断线用同一个 client_id 共试 3 次（服务端按 client_id 去重，
+  不会发重）；getuploadurl 断线退避重试共 3 次；CDN 上传失败共试 3 次（4xx 立即放弃）。
+- **脚本主动发送**：`send` 的 context_token 写 `auto`，用该用户最近一次消息留下的 token，
+  后台任务做完后可以直接用脚本把结果发回微信。
 
 ## 边界与说明（如实）
 

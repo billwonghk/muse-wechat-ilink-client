@@ -30,7 +30,7 @@
 1. 认领：`mv ~/hooks/state/ilink-pending.json ~/hooks/state/ilink-processing.json`，mv 失败说明别的 worker 已认领，安静结束。认领后马上 `touch` 处理文件，处理期间约每 60 秒再 `touch` 一次（超过 10 分钟没动静会被钩子回收重派）。
 2. "正在输入"已由 `poll` 点亮；组织回复超过 30 秒时跑 `python3 cli.py typing <from_user_id> start` 续亮。
 3. 发送前再看一眼 `ilink-pending.json`，有新消息就一起认领、合并成一轮回复。
-4. 回复：`python3 cli.py send <from_user_id> <context_token> - --key <这批第一条的 message_id>`（正文走 stdin）；拆成多条时 key 加序号后缀（`<message_id>-1`、`<message_id>-2`）。发完跑 `python3 cli.py typing <from_user_id> stop`，删掉 `ilink-processing.json`。
+4. 回复：`python3 cli.py send <from_user_id> <context_token> - --key <这批第一条的 message_id>`（正文走 stdin）；拆成多条时 key 加序号后缀（`<message_id>-1`、`<message_id>-2`）。发完跑 `python3 cli.py typing <from_user_id> stop`，删掉 `ilink-processing.json`。断线重试已由脚本内部做完（同一 client_id 共试 3 次），返回 `SEND_FAILED[阶段]` 时用同一个 `--key` 原样再跑一次；仍失败就如实告诉用户没发出去，不要说已发送，失败详情在 `send-errors.log`。
 5. 守候：运行 `bash hook/ilink-warm-wait.sh`，不要直接结束。输出 `NEW_MESSAGES` 时回到第 1 步，不要重读上下文文件；输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 时安静结束。
 
 - 切换/重绑注意：同一微信号重新绑定后，旧的登录态预计会失效。给已在用其他桥的用户切换时，把「扫码」和「停旧桥、起新客户端」放在同一次操作里连着做。
