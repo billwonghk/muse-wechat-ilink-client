@@ -15,6 +15,7 @@
 - `SKILL.md`：给 Muse 的部署与运行说明。
 - `skill.yaml`：技能描述文件。
 - `ilink_client.py`、`cli.py`：客户端本体（纯 Python 标准库），说明见下文。
+- `hook/ilink-watch.sh`：钩子脚本（每 5 秒触发、单实例锁、消息队列与告警处理），注册成钩子后负责把新消息送进微信专用旁聊。
 
 ---
 
