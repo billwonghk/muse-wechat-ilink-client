@@ -50,7 +50,13 @@ import uuid
 
 BASE_URL = "https://ilinkai.weixin.qq.com"
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
-CHANNEL_VERSION = "0.1.0"
+# 请求标识照抄腾讯官方插件 @tencent-weixin/openclaw-weixin 2.4.10（dist/src/api/api.js）：
+# - base_info.channel_version = 包版本号 "2.4.10"
+# - 每个请求都带 iLink-App-Id（包里 ilink_appid = "bot"）和
+#   iLink-App-ClientVersion（版本号编码成 uint32：major<<16 | minor<<8 | patch）
+CHANNEL_VERSION = "2.4.10"
+ILINK_APP_ID = "bot"
+ILINK_APP_CLIENT_VERSION = str((2 << 16) | (4 << 8) | 10)  # "2.4.10" → 132106
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CREDENTIALS_PATH = os.path.join(HERE, "credentials.json")
@@ -301,7 +307,9 @@ class ILinkClient:
                  base: str | None = None, extra_headers: dict | None = None) -> dict:
         url = (base or self.base_url) + path
         data = None
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json",
+                   "iLink-App-Id": ILINK_APP_ID,
+                   "iLink-App-ClientVersion": ILINK_APP_CLIENT_VERSION}
         if extra_headers:
             headers.update(extra_headers)
         if body is not None:
@@ -400,7 +408,7 @@ class ILinkClient:
             return _retry_on_transport(
                 lambda: self._request("GET", path, timeout=QR_STATUS_TIMEOUT,
                                       base=self.login_base_url,
-                                      extra_headers={"iLink-App-ClientVersion": "1"}),
+                                      extra_headers={"iLink-App-ClientVersion": ILINK_APP_CLIENT_VERSION}),
                 retry_timeouts=False)
         except ILinkTimeout:
             return {"status": "wait"}
