@@ -17,6 +17,7 @@
 - `ilink_client.py`、`cli.py`：客户端本体（纯 Python 标准库），说明见下文。
 - `hook/ilink-watch.sh`：钩子脚本（每 5 秒触发、单实例锁、消息队列与告警处理），注册成钩子后负责把新消息送进微信专用旁聊。
 - `hook/ilink-warm-wait.sh`：回复后守候脚本。worker 回完一条后运行它守候，连续聊天不用每条都冷启动。
+- `hook/cdn-diag.sh`：出网路径诊断。打印出网代理、经代理看到的腾讯证书签发者（判断代理是只转发还是在中间解密）、是否注入了额外 CA。不发消息、不耗 token。
 - `hook/media-size-test.sh`：视频大小测试脚本。把一段视频压成几个大小逐个发给主人，找出从多大开始发不出去（会真的发消息，跑前须主人同意）。
 
 ---
@@ -132,6 +133,12 @@
 - **发送失败完整记录** `send-errors.log`：每次失败一行 JSON，记卡在哪一段
   （getuploadurl / cdn_upload / sendmessage）、文件字节数、已上传密文字节数、HTTP 状态、
   耗时和错误原文。`send` 的输出也带阶段：`SEND_FAILED[cdn_upload]: …`。
+- **CDN 上传诊断**：上传失败时，每次尝试都记状态码、耗时、腾讯 CDN 的 `x-error-message`
+  （官方插件失败时读的就是这个头）、`server` / `via` 等能看出响应出自谁的头和响应体开头，
+  写进 `send-errors.log` 的 `attempts`。
+- **只上传、不发消息的探测**：`python3 cli.py upload-probe <KB> [KB ...] [--kind file|video|image]`
+  用随机数据走 getuploadurl + CDN 上传，不调 sendmessage，对方微信里什么都看不到。用来找大小门槛、
+  看上传速度，不打扰用户。
 - **发送重试在脚本里做**：sendmessage 断线用同一个 client_id 共试 3 次（服务端按 client_id 去重，
   不会发重）；getuploadurl 断线退避重试共 3 次；CDN 上传失败共试 3 次（4xx 立即放弃）。
 - **脚本主动发送**：`send` 的 context_token 写 `auto`，用该用户最近一次消息留下的 token，
